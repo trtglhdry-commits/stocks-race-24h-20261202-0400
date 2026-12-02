@@ -34,7 +34,9 @@ interface Lot {
 
 const closes = new Map<string, bigint[]>();
 const lots = new Map<string, Lot[]>();
-const pendingBuy = new Map<string, string>();
+const pendingBuy = new Map<string, { symbol: string; notional: bigint }>();
+const pendingBuyCount = new Map<string, number>();
+const pendingBuySpend = new Map<string, bigint>();
 const pendingSell = new Map<string, { symbol: string; lot: Lot }>();
 let nextId = 1;
 
@@ -58,11 +60,17 @@ await runBars({
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
     // 1. Fold fills: confirmed buys become lots; filled sells leave lots.
     // A rejected sell puts its lot back so it can be retried next bar.
+    // A buy's notional stays reserved until its fill lands or is rejected,
+    // so consecutive bars cannot over-commit one symbol past the weight cap.
     for (const f of batch.fills) {
-      const buySym = pendingBuy.get(f.client_id);
+      const buy = pendingBuy.get(f.client_id);
       const sell = pendingSell.get(f.client_id);
       if (f.status !== 'filled') {
-        if (buySym !== undefined) pendingBuy.delete(f.client_id);
+        if (buy !== undefined) {
+          pendingBuy.delete(f.client_id);
+          pendingBuyCount.set(buy.symbol, (pendingBuyCount.get(buy.symbol) ?? 1) - 1);
+          pendingBuySpend.set(buy.symbol, (pendingBuySpend.get(buy.symbol) ?? 0n) - buy.notional);
+        }
         if (sell !== undefined) {
           pendingSell.delete(f.client_id);
           const arr = lots.get(sell.symbol) ?? [];
@@ -71,11 +79,13 @@ await runBars({
         }
         continue;
       }
-      if (buySym !== undefined) {
+      if (buy !== undefined) {
         pendingBuy.delete(f.client_id);
-        const arr = lots.get(buySym) ?? [];
+        pendingBuyCount.set(buy.symbol, (pendingBuyCount.get(buy.symbol) ?? 1) - 1);
+        pendingBuySpend.set(buy.symbol, (pendingBuySpend.get(buy.symbol) ?? 0n) - buy.notional);
+        const arr = lots.get(buy.symbol) ?? [];
         arr.push({ qty: BigInt(f.qty), entry: BigInt(f.price) });
-        lots.set(buySym, arr);
+        lots.set(buy.symbol, arr);
       } else if (sell !== undefined) {
         pendingSell.delete(f.client_id);
       }
@@ -110,14 +120,18 @@ await runBars({
       }
       lots.set(sym, keep);
       // Buys: dip below the trailing peak, capped by clip, cash and the 50% weight room.
-      if (inWindow < CUTOFF_BAR && keep.length < MAX_LOTS && peak > 0n && bpsDiff(peak, close) >= DIP_BPS) {
-        const room = state.weightRoom(sym);
+      // Pending buys count toward the lot cap and reserve weight room.
+      const heldLots = keep.length + (pendingBuyCount.get(sym) ?? 0);
+      if (inWindow < CUTOFF_BAR && heldLots < MAX_LOTS && peak > 0n && bpsDiff(peak, close) >= DIP_BPS) {
+        const room = state.weightRoom(sym) - (pendingBuySpend.get(sym) ?? 0n);
         let spend = CLIP;
         if (spend > cashLeft) spend = cashLeft;
         if (spend > room) spend = room;
         if (spend >= 1_000_000n) {
           const cid = `b${nextId++}`;
-          pendingBuy.set(cid, sym);
+          pendingBuy.set(cid, { symbol: sym, notional: spend });
+          pendingBuyCount.set(sym, (pendingBuyCount.get(sym) ?? 0) + 1);
+          pendingBuySpend.set(sym, (pendingBuySpend.get(sym) ?? 0n) + spend);
           orders.push({ side: 'buy', client_id: cid, symbol: sym, notional_quote_units: spend, max_slippage_bps: MAX_SLIP_BPS });
           cashLeft -= spend;
         }
